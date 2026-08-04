@@ -1,0 +1,14 @@
+# HTTP：抓取證交所 / 櫃買中心公開 API
+requests>=2.32.0
+
+# 資料處理：面板資料、rolling max、排序
+pandas>=2.2.0
+
+# parquet 快取（pandas 的 to_parquet 後端）
+pyarrow>=16.0.0
+
+# 終端機表格輸出與進度條
+rich>=13.7.0
+
+# 匯出 Excel（--format xlsx）
+openpyxl>=3.1.0

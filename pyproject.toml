@@ -1,0 +1,19 @@
+[project]
+name = "margin"
+version = "0.1.0"
+description = "台股融資餘額與股價高點回撤掃描器"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.32.0",
+    "pandas>=2.2.0",
+    "pyarrow>=16.0.0",
+    "rich>=13.7.0",
+    "openpyxl>=3.1.0",
+]
+
+[project.scripts]
+margin-scan = "margin_scan.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["margin_scan*"]
