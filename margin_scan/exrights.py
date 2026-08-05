@@ -1,17 +1,22 @@
-"""除權息事件。
+"""除權息還原因子。
 
-為什麼需要這個模組：**本專案的收盤價未還原權息**。個股除權息當天股價會
-向下跳空一段股利金額，如果這個跳空落在「股價高點之後」，就會被算進股價
-回撤裡，讓跌幅看起來比實際大。
+官方公告的收盤價**未還原權息**：除息當天股價會向下跳空一段股利金額。
+若不還原，只要除權息落在股價高點之後，跌幅就會被灌大。
 
-注意：融資餘額**沒有**「除權息強制回補」這種規定 —— 強制回補只適用於
-融券（停止過戶前六個營業日起停止融券賣出並了結）。以本專案一年份資料
-對 1,394 筆除權息事件做事件研究，除權息日當天的融資餘額相對 25 個交易日
-前的變化，中位數僅 −1.6%，平均為 +11.4%（融資高峰中位數落在除權息前一日，
-屬於「搶息」買盤）。因此除權息對融資餘額的影響很小，且方向偏向增加而非
-減少。
+本模組取回每一次除權息的兩個還原倍數：
 
-整個區間只需要 4 次請求（上市／上櫃 × 已發生／預告）。
+    price_factor = 除權息參考價 / 除權息前收盤價
+        用來把除權息「之前」的股價乘上此值，使整段序列與現價同基準。
+        對除息與除權都適用，因為參考價已同時反映配息與配股。
+
+    share_factor = (除權息前收盤價 − 息值) / 除權息參考價
+        配股會讓股數變多，融資「張數」同步放大，因此除權息之前的張數要
+        乘上此值才能比較。純除息時為 1.0（股數不變）。
+
+注意：融資餘額本身**不受**除權息制度影響 —— 「強制回補」只適用於融券。
+以一年份資料對 1,394 筆除權息事件做事件研究，除權息日當天的融資餘額相對
+25 個交易日前的變化，中位數僅 −1.6%、平均 +11.4%（高峰落在除權息前一日，
+屬搶息買盤）。這裡調整張數純粹是因為「配股使股數改變」，與情緒無關。
 """
 
 from __future__ import annotations
@@ -27,28 +32,22 @@ from .http_client import FetchError, get_json
 
 log = logging.getLogger(__name__)
 
-# 已發生的除權息（結果表）
 TWSE_EXRIGHT_URL = "https://www.twse.com.tw/rwd/zh/exRight/TWT49U"
 TPEX_EXRIGHT_URL = "https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ"
 
-# 尚未發生的除權息（預告表）。用途是提示「即將除息」的個股：除息前數日常有
-# 搶息買盤，可能墊高目前的融資餘額，使融資回撤被低估。
-TWSE_UPCOMING_URL = "https://www.twse.com.tw/rwd/zh/exRight/TWT48U"
-TPEX_UPCOMING_URL = "https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost"
+EXRIGHT_COLS = ["code", "ex_date", "kind", "price_factor", "share_factor"]
 
-EXRIGHT_COLS = ["code", "ex_date", "kind"]
+# 還原倍數的合理範圍。超出範圍代表官方資料異常（或減資之類的特殊處理），
+# 交給 analysis 的價格斷點偵測處理，這裡直接略過以免過度調整。
+_MIN_FACTOR, _MAX_FACTOR = 0.5, 1.05
 
 
 def _roc_to_date(text: str) -> pd.Timestamp:
-    """民國日期 → 西元。
-
-    支援 "114年06月02日"、"114/06/02" 與緊接的 "1150727" 三種格式。
-    """
+    """民國日期 → 西元。支援 "114年06月02日"、"114/06/02"、"1150727"。"""
     raw = str(text).strip()
     digits = re.findall(r"\d+", raw)
 
     if len(digits) == 1 and len(digits[0]) in (6, 7):
-        # 緊接格式：民國年(2~3碼) + 月(2) + 日(2)
         token = digits[0]
         year, month, day = int(token[:-4]), int(token[-4:-2]), int(token[-2:])
     elif len(digits) >= 3:
@@ -56,12 +55,42 @@ def _roc_to_date(text: str) -> pd.Timestamp:
     else:
         return pd.NaT
 
-    if year < 1911:  # 民國年
+    if year < 1911:
         year += 1911
     try:
         return pd.Timestamp(year=year, month=month, day=day)
     except ValueError:
         return pd.NaT
+
+
+def _num(value) -> float:
+    text = str(value).strip().replace(",", "")
+    text = re.sub(r"<[^>]*>", "", text)
+    try:
+        return float(text)
+    except ValueError:
+        return float("nan")
+
+
+def _factors(pre: float, ref: float, cash: float | None) -> tuple[float, float]:
+    """由前收盤價、參考價與息值算出價格與股數的還原倍數。"""
+    if not (pre > 0 and ref > 0):
+        return float("nan"), float("nan")
+
+    price_factor = ref / pre
+    if not (_MIN_FACTOR <= price_factor <= _MAX_FACTOR):
+        return float("nan"), float("nan")
+
+    if cash is None or pd.isna(cash):
+        # 息值未知（證交所的「權息」同時配股配息，只公布權值+息值合計）。
+        # 台股九成以上為純配息，因此保守地當作股數不變。
+        share_factor = 1.0
+    else:
+        share_factor = (pre - cash) / ref
+        if not (1.0 - 1e-9 <= share_factor <= 3.0):
+            share_factor = 1.0  # 超出合理範圍視為純配息
+
+    return price_factor, max(share_factor, 1.0)
 
 
 def _fetch_twse(start: dt.date, end: dt.date) -> pd.DataFrame:
@@ -79,16 +108,21 @@ def _fetch_twse(start: dt.date, end: dt.date) -> pd.DataFrame:
     fields = [str(f).strip() for f in payload["fields"]]
     i_date = fields.index("資料日期")
     i_code = fields.index("股票代號")
-    i_kind = fields.index("權/息") if "權/息" in fields else None
+    i_pre = fields.index("除權息前收盤價")
+    i_ref = fields.index("除權息參考價")
+    i_sum = fields.index("權值+息值")
+    i_kind = fields.index("權/息")
 
-    rows = [
-        (
-            str(r[i_code]).strip(),
-            _roc_to_date(r[i_date]),
-            str(r[i_kind]).strip() if i_kind is not None else "",
-        )
-        for r in payload["data"]
-    ]
+    rows = []
+    for r in payload["data"]:
+        kind = str(r[i_kind]).strip()
+        pre, ref = _num(r[i_pre]), _num(r[i_ref])
+        # 證交所只公布「權值+息值」合計：純除息時該值即為息值，
+        # 純除權時息值為 0，兩者混合（權息）則無從拆分。
+        cash = {"息": _num(r[i_sum]), "權": 0.0}.get(kind)
+        pf, sf = _factors(pre, ref, cash)
+        rows.append((str(r[i_code]).strip(), _roc_to_date(r[i_date]), kind, pf, sf))
+
     return pd.DataFrame(rows, columns=EXRIGHT_COLS)
 
 
@@ -109,93 +143,53 @@ def _fetch_tpex(start: dt.date, end: dt.date) -> pd.DataFrame:
     fields = [str(f).strip() for f in table["fields"]]
     i_date = fields.index("除權息日期")
     i_code = fields.index("代號")
-    i_kind = fields.index("權/息") if "權/息" in fields else None
+    i_pre = fields.index("除權息前收盤價")
+    i_ref = fields.index("除權息參考價")
+    i_kind = fields.index("權/息")
+    i_cash = fields.index("息值")  # 櫃買有拆開公布，可精確算出配股倍數
 
-    rows = [
-        (
-            str(r[i_code]).strip(),
-            _roc_to_date(r[i_date]),
-            str(r[i_kind]).strip() if i_kind is not None else "",
+    rows = []
+    for r in table["data"]:
+        pre, ref, cash = _num(r[i_pre]), _num(r[i_ref]), _num(r[i_cash])
+        pf, sf = _factors(pre, ref, cash)
+        rows.append(
+            (
+                str(r[i_code]).strip(),
+                _roc_to_date(r[i_date]),
+                str(r[i_kind]).strip(),
+                pf,
+                sf,
+            )
         )
-        for r in table["data"]
-    ]
-    return pd.DataFrame(rows, columns=EXRIGHT_COLS)
 
-
-def _fetch_twse_upcoming(start: dt.date, end: dt.date) -> pd.DataFrame:
-    """上市除權除息「預告表」：尚未發生的除權息。無日期參數，回傳當前全部。"""
-    payload = get_json(TWSE_UPCOMING_URL, {"response": "json"})
-    if str(payload.get("stat", "")).upper() != "OK" or not payload.get("data"):
-        return pd.DataFrame(columns=EXRIGHT_COLS)
-
-    fields = [str(f).strip() for f in payload["fields"]]
-    i_date = fields.index("除權除息日期")
-    i_code = fields.index("股票代號")
-    i_kind = fields.index("除權息") if "除權息" in fields else None
-
-    rows = [
-        (
-            str(r[i_code]).strip(),
-            _roc_to_date(r[i_date]),
-            str(r[i_kind]).strip() if i_kind is not None else "",
-        )
-        for r in payload["data"]
-    ]
-    return pd.DataFrame(rows, columns=EXRIGHT_COLS)
-
-
-def _fetch_tpex_upcoming(start: dt.date, end: dt.date) -> pd.DataFrame:
-    """上櫃除權息預告（OpenAPI，回傳 JSON 陣列）。"""
-    payload = get_json(TPEX_UPCOMING_URL, {})
-    if not isinstance(payload, list) or not payload:
-        return pd.DataFrame(columns=EXRIGHT_COLS)
-
-    rows = [
-        (
-            str(item.get("SecuritiesCompanyCode", "")).strip(),
-            _roc_to_date(item.get("ExRrightsExDividendDate", "")),
-            str(item.get("ExRrightsExDividend", "")).strip(),
-        )
-        for item in payload
-    ]
     return pd.DataFrame(rows, columns=EXRIGHT_COLS)
 
 
 def load_exrights(start: dt.date, end: dt.date, *, allow_fetch: bool = True) -> pd.DataFrame:
-    """取得區間內所有除權息事件（已發生 + 預告），回傳 code / ex_date / kind。
+    """取得區間內已發生的除權息與其還原倍數。
 
-    結果表收錄已發生的除權息（用來判斷股價回撤是否含除息跳空），預告表則
-    涵蓋即將除息者（用來提示搶息買盤可能墊高目前的融資餘額）。
-
-    快取 key 含今日日期，讓預告表每天自動更新一次。
-    抓取失敗時回傳空表（掃描仍可進行，只是少了標記）。
+    只需要「已發生」的事件：尚未除息的個股，股價還沒跳空，不需要還原。
+    整段區間只要 2 次請求，結果依區間快取。
     """
-    key = f"{start:%Y%m%d}_{end:%Y%m%d}_{dt.date.today():%Y%m%d}"
+    key = f"{start:%Y%m%d}_{end:%Y%m%d}"
     cache_hit = _load_range_cache(key)
     if cache_hit is not None:
         return cache_hit
     if not allow_fetch:
         return pd.DataFrame(columns=EXRIGHT_COLS)
 
-    sources = (
-        ("上市已除權息", _fetch_twse),
-        ("上櫃已除權息", _fetch_tpex),
-        ("上市除權息預告", _fetch_twse_upcoming),
-        ("上櫃除權息預告", _fetch_tpex_upcoming),
-    )
     frames = []
-    for name, fetch in sources:
+    for name, fetch in (("上市", _fetch_twse), ("上櫃", _fetch_tpex)):
         try:
             frames.append(fetch(start, end))
         except (FetchError, ValueError, KeyError, TypeError) as err:
-            log.warning("%s資料抓取失敗：%s（將略過此來源的標記）", name, err)
+            log.warning("%s除權息資料抓取失敗：%s（該市場將不還原權息）", name, err)
 
     if not frames:
         return pd.DataFrame(columns=EXRIGHT_COLS)
 
-    events = pd.concat(frames, ignore_index=True).dropna(subset=["ex_date"])
-
-    # 預告表沒有日期參數，回傳的是「當前全部」預告，必須自行裁到查詢區間
+    events = pd.concat(frames, ignore_index=True)
+    events = events.dropna(subset=["ex_date", "price_factor"])
     events = events[
         (events["ex_date"] >= pd.Timestamp(start)) & (events["ex_date"] <= pd.Timestamp(end))
     ]
@@ -203,6 +197,20 @@ def load_exrights(start: dt.date, end: dt.date, *, allow_fetch: bool = True) -> 
 
     _save_range_cache(key, events)
     return events
+
+
+def by_code(events: pd.DataFrame) -> dict[str, list[tuple[pd.Timestamp, float, float]]]:
+    """整理成 {代號: [(除權息日, 價格倍數, 股數倍數), ...]}，供還原計算使用。"""
+    if events.empty:
+        return {}
+    mapping: dict[str, list[tuple[pd.Timestamp, float, float]]] = {}
+    for row in events.itertuples(index=False):
+        mapping.setdefault(row.code, []).append(
+            (row.ex_date, float(row.price_factor), float(row.share_factor))
+        )
+    for codes in mapping.values():
+        codes.sort()
+    return mapping
 
 
 def _range_path(key: str):
@@ -216,10 +224,15 @@ def _load_range_cache(key: str) -> pd.DataFrame | None:
     if not path.exists():
         return None
     try:
-        return pd.read_parquet(path)
+        frame = pd.read_parquet(path)
     except Exception:
         path.unlink(missing_ok=True)
         return None
+    # 舊版快取沒有還原倍數欄位，直接作廢重抓
+    if not set(EXRIGHT_COLS).issubset(frame.columns):
+        path.unlink(missing_ok=True)
+        return None
+    return frame
 
 
 def _save_range_cache(key: str, events: pd.DataFrame) -> None:
@@ -227,38 +240,3 @@ def _save_range_cache(key: str, events: pd.DataFrame) -> None:
     tmp = path.with_suffix(".parquet.tmp")
     events.to_parquet(tmp, index=False)
     tmp.replace(path)
-
-
-def annotate(result: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
-    """加上 ex_div_date：只標記**落在股價高點之後**的除權息。
-
-    除權息之所以會讓數字失真，是因為收盤價未還原權息、當天會向下跳空。
-    這個跳空唯有發生在「股價高點之後」，才會被計入股價回撤。高點之前的
-    除權息對回撤沒有任何影響 —— 高點本身就是除息後的價格。
-
-    這樣界定也讓 --exclude-exdiv 保持實用：若改成標記整段區間內的所有
-    除權息，掃描一年時幾乎每一檔配息股都會中，清單會被清空。
-    """
-    out = result.copy()
-    valid = events.dropna(subset=["ex_date"]) if not events.empty else events
-    if valid.empty:
-        out["ex_div_date"] = pd.NaT
-        return out
-
-    paired = out[["code", "price_peak_date"]].merge(
-        valid[["code", "ex_date"]], on="code", how="inner"
-    )
-    # 股價高點之後的除權息才會汙染回撤；高點日缺漏時保守地一律保留
-    relevant = paired[
-        paired["price_peak_date"].isna() | (paired["ex_date"] > paired["price_peak_date"])
-    ]
-    if relevant.empty:
-        out["ex_div_date"] = pd.NaT
-        return out
-
-    first = (
-        relevant.groupby("code", as_index=False)["ex_date"]
-        .min()
-        .rename(columns={"ex_date": "ex_div_date"})
-    )
-    return out.merge(first, on="code", how="left")

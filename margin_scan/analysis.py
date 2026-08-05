@@ -31,6 +31,40 @@ SPLIT_DOWN_RATIO = 0.80
 SPLIT_UP_RATIO = 1.25
 
 
+def dividend_adjust(
+    group: pd.DataFrame, events: list[tuple[pd.Timestamp, float, float]]
+) -> tuple[pd.DataFrame, int]:
+    """還原除權息造成的價格跳空，讓高點與現價處於同一基準。
+
+    官方收盤價未還原權息，除息當天會向下跳空一段股利。只要跳空落在股價
+    高點之後，就會被算進股價回撤裡。做法是把每次除權息「之前」的股價乘上
+    參考價／前收盤價；配股的部分同時把融資張數乘上股數倍數（配股使股數
+    變多，張數同步放大）。
+
+    必須在價格斷點偵測（back_adjust）之前執行：還原後除權息的跳空消失，
+    剩下的大幅斷點才確定是分割／面額變更／減資。
+    """
+    out = group.copy()
+    if not events:
+        return out, 0
+
+    price_mult = pd.Series(1.0, index=out.index)
+    share_mult = pd.Series(1.0, index=out.index)
+    applied = 0
+
+    for ex_date, price_factor, share_factor in events:
+        earlier = out["date"] < ex_date
+        if not earlier.any():
+            continue  # 除權息發生在資料起點之前，無須還原
+        price_mult.loc[earlier] *= price_factor
+        share_mult.loc[earlier] *= share_factor
+        applied += 1
+
+    out["close"] = out["close"] * price_mult
+    out["margin_balance"] = out["margin_balance"] * share_mult
+    return out, applied
+
+
 def back_adjust(group: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
     """把股票分割／面額變更造成的價格斷點還原，讓高點與現值處於同一基準。
 
@@ -110,7 +144,12 @@ def _series_stats(
     }
 
 
-def compute_drawdowns(panel: pd.DataFrame, *, split_adjust: bool = True) -> pd.DataFrame:
+def compute_drawdowns(
+    panel: pd.DataFrame,
+    *,
+    split_adjust: bool = True,
+    dividend_events: dict[str, list[tuple[pd.Timestamp, float, float]]] | None = None,
+) -> pd.DataFrame:
     """把長表壓縮成「一檔一列」的回撤結果。"""
     if panel.empty:
         return pd.DataFrame()
@@ -121,6 +160,12 @@ def compute_drawdowns(panel: pd.DataFrame, *, split_adjust: bool = True) -> pd.D
     for code, group in panel.groupby("code", sort=False):
         group = group.sort_values("date")
         latest = group.iloc[-1]
+
+        # 先還原權息，再偵測價格斷點：兩者順序不能顛倒，否則除權息的跳空
+        # 會被當成分割而重複調整
+        n_div = 0
+        if dividend_events:
+            group, n_div = dividend_adjust(group, dividend_events.get(code, []))
 
         adjusted = False
         if split_adjust:
@@ -136,6 +181,7 @@ def compute_drawdowns(panel: pd.DataFrame, *, split_adjust: bool = True) -> pd.D
             # 接近 100%，會把排行榜前段全部佔滿。
             "last_date": group["date"].max(),
             "split_adjusted": adjusted,
+            "ex_div_count": n_div,
         }
         record.update(_series_stats(group, "margin_balance", "margin", allow_zero=True))
         record.update(_series_stats(group, "close", "price", allow_zero=False))
@@ -160,6 +206,7 @@ def compute_drawdowns(panel: pd.DataFrame, *, split_adjust: bool = True) -> pd.D
             "days",
             "last_date",
             "split_adjusted",
+            "ex_div_count",
         ]
     ]
 

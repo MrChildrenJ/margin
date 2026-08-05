@@ -14,7 +14,7 @@ from rich.table import Table
 
 from .analysis import SORT_KEYS, apply_filters, compute_drawdowns, sort_result
 from .config import DEFAULT_LOOKBACK_DAYS, DEFAULT_MIN_PEAK_MARGIN, OUT_DIR
-from .exrights import annotate, load_exrights
+from .exrights import by_code, load_exrights
 from .groups import (
     GROUPS_PATH,
     GroupError,
@@ -84,12 +84,8 @@ def build_parser() -> argparse.ArgumentParser:
                                 "用於排除已下市／停牌（預設 10，-1 為不過濾）")
     screening.add_argument("--include-etf", action="store_true",
                            help="納入 ETF / ETN（預設只掃描一般個股）")
-    screening.add_argument("--exclude-exdiv", action="store_true",
-                           help="排除股價高點之後有除權息的個股"
-                                "（收盤價未還原權息，除息跳空會灌大股價回撤）")
-    screening.add_argument("--exdiv-lookahead", type=int, default=10, metavar="N",
-                           help="除權息名單往結束日之後多查 N 天，用於提示即將除息"
-                                "（搶息買盤可能墊高目前融資餘額，預設 10）")
+    screening.add_argument("--no-dividend-adjust", action="store_true",
+                           help="不還原除權息造成的價格跳空（預設會還原）")
     screening.add_argument("--codes", nargs="+", metavar="CODE",
                            help="只看指定股票代號，會略過其他篩選條件")
 
@@ -129,12 +125,6 @@ def _fmt_num(value: float, digits: int = 2) -> str:
     return f"{value:,.{digits}f}"
 
 
-def _fmt_date(value) -> str:
-    if pd.isna(value):
-        return "-"
-    return pd.Timestamp(value).strftime("%m/%d")
-
-
 def _fmt_peak_date(value) -> str:
     """高點日期。回溯區間預設一年，只印月日會分不出年份，因此帶上年份末兩碼。"""
     if pd.isna(value):
@@ -167,13 +157,8 @@ def render_table(
     table.add_column("收盤價", justify="right", no_wrap=True)
     table.add_column("股價回撤", justify="right", style="magenta", no_wrap=True)
     table.add_column("差值", justify="right", style="bold green", no_wrap=True)
-    table.add_column("除息", justify="center", no_wrap=True)
 
-    has_exdiv = "ex_div_date" in result.columns
     for row in result.itertuples(index=False):
-        ex_mark = ""
-        if has_exdiv and not pd.isna(row.ex_div_date):
-            ex_mark = f"[red]{_fmt_date(row.ex_div_date)}[/red]"
         table.add_row(
             row.code,
             str(row.name)[:8],
@@ -187,7 +172,6 @@ def render_table(
             _fmt_num(row.price_last),
             _fmt_pct(row.price_drawdown_pct),
             _fmt_pct(row.spread_pct),
-            ex_mark,
         )
 
     console.print(table)
@@ -195,10 +179,7 @@ def render_table(
         "[dim]差值 = 融資回撤% - 股價回撤%。為正 = 融資退場幅度大於股價跌幅（浮額清洗）；"
         "為負 = 股價跌幅大於融資減少幅度（融資套牢未認賠）。[/dim]"
     )
-    console.print(
-        "[dim]「除息」欄有日期者，該次除權息落在股價高點之後；因收盤價未還原權息，"
-        "其股價回撤含有除息跳空（可用 --exclude-exdiv 排除）。[/dim]"
-    )
+    console.print("[dim]股價已還原權息與股票分割，回撤為實質跌幅。[/dim]")
 
 
 CHINESE_HEADERS = {
@@ -217,7 +198,7 @@ CHINESE_HEADERS = {
     "days": "取樣天數",
     "last_date": "最後資料日",
     "split_adjusted": "已還原分割",
-    "ex_div_date": "鄰近除權息日",
+    "ex_div_count": "已還原除權息次數",
 }
 
 
@@ -227,7 +208,7 @@ def export(result: pd.DataFrame, fmt: str, out_path: str | None) -> None:
     path = out_path or str(OUT_DIR / f"margin_drawdown_{stamp}.{fmt}")
 
     export_df = result.copy()
-    for col in ("margin_peak_date", "price_peak_date", "ex_div_date", "last_date"):
+    for col in ("margin_peak_date", "price_peak_date", "last_date"):
         if col in export_df.columns:
             export_df[col] = pd.to_datetime(export_df[col]).dt.strftime("%Y-%m-%d")
     for col in ("margin_drawdown_pct", "price_drawdown_pct", "spread_pct"):
@@ -356,18 +337,21 @@ def main(argv: list[str] | None = None) -> int:
     trading_days = panel["date"].nunique()
     console.print(f"[cyan]實際交易日 {trading_days} 天，個股 {panel['code'].nunique()} 檔[/cyan]")
 
-    result = compute_drawdowns(panel, split_adjust=not args.no_split_adjust)
+    # 還原權息：官方收盤價未還原權息，除息跳空若落在股價高點之後就會灌大
+    # 股價回撤。取得區間內所有除權息的還原倍數後，交給 compute_drawdowns
+    # 在偵測價格斷點「之前」套用。
+    dividend_events = None
+    if not args.no_dividend_adjust:
+        events = load_exrights(start, end, allow_fetch=not args.no_fetch)
+        dividend_events = by_code(events)
+        if events.empty:
+            console.print("[yellow]無除權息資料，股價將不還原權息。[/yellow]")
 
-    # 標記除權息：收盤價未還原權息，除息當天的向下跳空若落在股價高點之後，
-    # 就會被灌進股價回撤裡。因此要查整段掃描區間（再往後一小段，以提示即將
-    # 除息、可能因搶息買盤而墊高目前融資餘額的個股）。
-    exdiv_end = end + dt.timedelta(days=args.exdiv_lookahead)
-    events = load_exrights(start, exdiv_end, allow_fetch=not args.no_fetch)
-    result = annotate(result, events)
-    if args.exclude_exdiv:
-        before = len(result)
-        result = result[result["ex_div_date"].isna()]
-        console.print(f"[cyan]已排除 {before - len(result)} 檔鄰近除權息的個股[/cyan]")
+    result = compute_drawdowns(
+        panel,
+        split_adjust=not args.no_split_adjust,
+        dividend_events=dividend_events,
+    )
 
     result = apply_filters(
         result,
