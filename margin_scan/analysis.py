@@ -144,18 +144,21 @@ def _series_stats(
     }
 
 
-def compute_drawdowns(
+def iter_adjusted(
     panel: pd.DataFrame,
     *,
     split_adjust: bool = True,
     dividend_events: dict[str, list[tuple[pd.Timestamp, float, float]]] | None = None,
-) -> pd.DataFrame:
-    """把長表壓縮成「一檔一列」的回撤結果。"""
-    if panel.empty:
-        return pd.DataFrame()
+):
+    """逐檔產出「已還原」的時間序列，供各種指標共用。
 
+    產出 (代號, 已還原的 group, 最新一列, 除權息還原次數, 是否偵測到分割)。
+
+    回撤與新高兩種掃描都必須建立在同一份還原結果上，因此把這段抽出來共用：
+    未還原的序列會同時汙染兩者 —— 面額變更過的個股（例如 8422 可寧衛
+    250 元 → 26 元）在原始價格上永遠不可能再創新高。
+    """
     panel = panel.sort_values(["code", "date"])
-    records = []
 
     for code, group in panel.groupby("code", sort=False):
         group = group.sort_values("date")
@@ -171,6 +174,24 @@ def compute_drawdowns(
         if split_adjust:
             group, adjusted = back_adjust(group)
 
+        yield code, group, latest, n_div, adjusted
+
+
+def compute_drawdowns(
+    panel: pd.DataFrame,
+    *,
+    split_adjust: bool = True,
+    dividend_events: dict[str, list[tuple[pd.Timestamp, float, float]]] | None = None,
+) -> pd.DataFrame:
+    """把長表壓縮成「一檔一列」的回撤結果。"""
+    if panel.empty:
+        return pd.DataFrame()
+
+    records = []
+
+    for code, group, latest, n_div, adjusted in iter_adjusted(
+        panel, split_adjust=split_adjust, dividend_events=dividend_events
+    ):
         record = {
             "code": code,
             "name": latest["name"],

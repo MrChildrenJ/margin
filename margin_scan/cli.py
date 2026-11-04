@@ -15,6 +15,14 @@ from rich.table import Table
 from .analysis import SORT_KEYS, apply_filters, compute_drawdowns, sort_result
 from .config import DEFAULT_LOOKBACK_DAYS, DEFAULT_MIN_PEAK_MARGIN, OUT_DIR
 from .exrights import by_code, load_exrights
+from .highs import (
+    HIGH_SORT_KEYS,
+    HISTORY_TOLERANCE_DAYS,
+    apply_high_filters,
+    compute_highs,
+    data_start_for,
+    sort_highs,
+)
 from .groups import (
     GROUPS_PATH,
     GroupError,
@@ -24,6 +32,7 @@ from .groups import (
     remove_from_group,
     resolve,
 )
+from .menu import run_menu
 from .pipeline import build_panel, fetch_missing, weekday_range
 
 # 輸出被導向檔案或管線時 rich 會退回 80 欄，表格會被壓爛；這裡給一個夠寬的下限。
@@ -54,6 +63,20 @@ def build_parser() -> argparse.ArgumentParser:
   python main.py --refresh-days 5
 """,
     )
+
+    mode = parser.add_argument_group("掃描模式")
+    mode.add_argument("--menu", action="store_true",
+                      help="進入互動式選單（不帶任何參數執行時會自動進入）")
+    mode.add_argument("--mode", choices=["drawdown", "high"], default="drawdown",
+                      help="drawdown=融資/股價回撤掃描（預設）；high=N 個月收盤價新高掃描")
+    mode.add_argument("--high-months", type=int, default=20, metavar="N",
+                      help="新高模式：收盤價需高於前 N 個月的所有收盤價（預設 20）")
+    mode.add_argument("--within", type=int, default=0, metavar="DAYS",
+                      help="新高模式：偵測「最近 DAYS 天內」曾創新高的個股，"
+                           "避免沒有每天掃描而漏掉（預設 0，只看最新交易日）")
+    mode.add_argument("--min-base-days", type=int, default=0, metavar="N",
+                      help="新高模式：距前高至少 N 天才列入，用於過濾「上週才創高、"
+                           "今天再高一點」的短基期（預設 0）")
 
     period = parser.add_argument_group("回溯區間")
     period.add_argument("--lookback-days", type=int, default=DEFAULT_LOOKBACK_DAYS,
@@ -100,9 +123,11 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--group-list", action="store_true", help="列出所有群組與其成員")
 
     output = parser.add_argument_group("排序與輸出")
-    output.add_argument("--sort", choices=list(SORT_KEYS), default="spread",
-                        help="排序欄位：margin=融資回撤, price=股價回撤, "
-                             "spread=兩者差值（預設 spread）")
+    all_sorts = list(SORT_KEYS) + [k for k in HIGH_SORT_KEYS if k not in SORT_KEYS]
+    output.add_argument("--sort", choices=all_sorts, default=None,
+                        help="排序欄位。回撤模式：margin=融資回撤, price=股價回撤, "
+                             "spread=兩者差值（預設）。新高模式：base=基期長度（預設）, "
+                             "breakout=突破幅度, recent=創高日由近而遠, margin=融資回撤")
     output.add_argument("--asc", action="store_true", help="改為由小到大排序")
     output.add_argument("--top", type=int, default=30, help="顯示前 N 筆（預設 30，0 為全部）")
     output.add_argument("--format", choices=["table", "csv", "xlsx"], default="table",
@@ -182,6 +207,90 @@ def render_table(
     console.print("[dim]股價已還原權息與股票分割，回撤為實質跌幅。[/dim]")
 
 
+def render_highs(
+    result: pd.DataFrame,
+    args,
+    start: dt.date,
+    end: dt.date,
+    group_label: str | None = None,
+) -> None:
+    scope = f"群組「{group_label}」" if group_label else "全市場"
+    window = f"最近 {args.within} 天內" if args.within else "最新交易日"
+    table = Table(
+        title=f"{scope} {args.high_months} 個月收盤價新高（{window}，"
+              f"共 {len(result)} 檔，排序：{args.sort}）",
+        header_style="bold cyan",
+        row_styles=["", "dim"],
+    )
+    table.add_column("代號", justify="left", no_wrap=True)
+    table.add_column("名稱", justify="left", no_wrap=True, max_width=8)
+    table.add_column("市場", justify="center", no_wrap=True)
+    table.add_column("創高日", justify="center", style="bold", no_wrap=True)
+    table.add_column("幾天前", justify="right", style="dim", no_wrap=True)
+    table.add_column("突破價", justify="right", no_wrap=True)
+    table.add_column("前高", justify="right", no_wrap=True)
+    table.add_column("前高日", justify="center", style="dim", no_wrap=True)
+    table.add_column("突破幅度", justify="right", style="bold green", no_wrap=True)
+    table.add_column("基期(天)", justify="right", style="cyan", no_wrap=True)
+    table.add_column("收盤價", justify="right", no_wrap=True)
+    table.add_column("突破後", justify="right", style="magenta", no_wrap=True)
+    table.add_column("融資回撤", justify="right", style="yellow", no_wrap=True)
+
+    for row in result.itertuples(index=False):
+        table.add_row(
+            row.code,
+            str(row.name)[:8],
+            row.market,
+            _fmt_peak_date(row.high_date),
+            str(row.days_since),
+            _fmt_num(row.high_close),
+            _fmt_num(row.prior_peak),
+            _fmt_peak_date(row.prior_peak_date),
+            _fmt_pct(row.breakout_pct),
+            str(row.base_days),
+            _fmt_num(row.last_close),
+            _fmt_pct(row.since_pct),
+            _fmt_pct(row.margin_drawdown_pct),
+        )
+
+    console.print(table)
+    console.print(
+        "[dim]基期 = 創高日距「前一個高點」的天數，越長代表整理越久、突破越有意義。"
+        "同一檔在偵測窗內多次創高時，取基期最長的那次（即起漲突破日）。[/dim]"
+    )
+    console.print(
+        "[dim]突破後 = 突破日至今的漲跌，正 = 突破後續強，負 = 已拉回。[/dim]"
+    )
+    console.print(
+        "[dim]融資回撤大 + 股價創新高 = 籌碼乾淨的突破（融資尚未追進）；"
+        "融資回撤為 0 代表融資同步衝高，追價槓桿已重。[/dim]"
+    )
+    console.print("[dim]股價已還原權息與股票分割，新高為實質新高。[/dim]")
+
+
+HIGH_CHINESE_HEADERS = {
+    "code": "代號",
+    "name": "名稱",
+    "market": "市場",
+    "high_date": "創高日",
+    "high_close": "突破價",
+    "prior_peak": "前高",
+    "prior_peak_date": "前高日",
+    "breakout_pct": "突破幅度%",
+    "base_days": "基期(天)",
+    "last_close": "收盤價",
+    "since_pct": "突破後漲跌%",
+    "days_since": "距今天數",
+    "margin_peak": "融資高點(張)",
+    "margin_peak_date": "融資高點日",
+    "margin_last": "融資現值(張)",
+    "margin_drawdown_pct": "融資回撤%",
+    "last_date": "最後資料日",
+    "split_adjusted": "已還原分割",
+    "ex_div_count": "已還原除權息次數",
+}
+
+
 CHINESE_HEADERS = {
     "code": "代號",
     "name": "名稱",
@@ -202,23 +311,31 @@ CHINESE_HEADERS = {
 }
 
 
-def export(result: pd.DataFrame, fmt: str, out_path: str | None) -> None:
+def export(
+    result: pd.DataFrame,
+    fmt: str,
+    out_path: str | None,
+    *,
+    headers: dict[str, str] | None = None,
+    stem: str = "margin_drawdown",
+    sheet_name: str = "回撤掃描",
+) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = out_path or str(OUT_DIR / f"margin_drawdown_{stamp}.{fmt}")
+    path = out_path or str(OUT_DIR / f"{stem}_{stamp}.{fmt}")
 
     export_df = result.copy()
-    for col in ("margin_peak_date", "price_peak_date", "last_date"):
-        if col in export_df.columns:
+    for col in export_df.columns:
+        if col.endswith("_date"):
             export_df[col] = pd.to_datetime(export_df[col]).dt.strftime("%Y-%m-%d")
-    for col in ("margin_drawdown_pct", "price_drawdown_pct", "spread_pct"):
-        export_df[col] = export_df[col].round(2)
-    export_df = export_df.rename(columns=CHINESE_HEADERS)
+        elif col.endswith("_pct"):
+            export_df[col] = export_df[col].round(2)
+    export_df = export_df.rename(columns=headers or CHINESE_HEADERS)
 
     if fmt == "csv":
         export_df.to_csv(path, index=False, encoding="utf-8-sig")  # Excel 開啟不亂碼
     else:
-        export_df.to_excel(path, index=False, sheet_name="回撤掃描")
+        export_df.to_excel(path, index=False, sheet_name=sheet_name)
 
     console.print(f"[green]已匯出 {len(export_df)} 筆 → {path}[/green]")
 
@@ -278,8 +395,98 @@ def _handle_group_command(args) -> int:
     return 0
 
 
+def _run_high(args, panel, dividend_events, start, end, group_label) -> int:
+    """新高模式：計算、篩選、輸出。"""
+    needed_start = data_start_for(end, args.high_months, args.within)
+    have_start = panel["date"].min()
+    # 寬限天數與 highs 判定個股歷史是否足夠時一致，避免兩邊給出矛盾的訊息
+    if have_start > needed_start + pd.Timedelta(days=HISTORY_TOLERANCE_DAYS):
+        short_months = (have_start - needed_start).days / 30.44
+        console.print(
+            f"[yellow]快取最早只到 {have_start:%Y-%m-%d}，"
+            f"但判定 {args.high_months} 個月新高需要 {needed_start:%Y-%m-%d} 起的資料"
+            f"（還缺約 {short_months:.1f} 個月）。[/yellow]"
+        )
+        console.print(
+            f"[yellow]請先補抓：python main.py --mode high "
+            f"--high-months {args.high_months} --within {args.within}"
+            f"（不加 --no-fetch）[/yellow]"
+        )
+
+    result, stats = compute_highs(
+        panel,
+        months=args.high_months,
+        within_days=args.within,
+        split_adjust=not args.no_split_adjust,
+        dividend_events=dividend_events,
+    )
+
+    if stats["insufficient_history"]:
+        console.print(
+            f"[dim]{stats['insufficient_history']} 檔因歷史不足 "
+            f"{args.high_months} 個月而略過（新上市，或快取回溯不夠長）。[/dim]"
+        )
+
+    if result.empty:
+        console.print("[yellow]沒有個股在指定期間內創下新高。[/yellow]")
+        return 0
+
+    result = apply_high_filters(
+        result,
+        include_etf=args.include_etf,
+        market=args.market,
+        min_price=args.min_price,
+        min_base_days=args.min_base_days,
+        min_margin_peak=args.min_margin,
+        codes=args.codes,
+    )
+    if result.empty:
+        console.print("[yellow]篩選後沒有符合條件的個股，請放寬 --min-base-days 等條件。[/yellow]")
+        return 0
+
+    result = sort_highs(result, args.sort, ascending=args.asc or None)
+    display = result if (args.top <= 0 or args.codes) else result.head(args.top)
+
+    if args.format == "table":
+        render_highs(display, args, start, end, group_label)
+    else:
+        export(
+            display,
+            args.format,
+            args.out,
+            headers=HIGH_CHINESE_HEADERS,
+            stem=f"high_{args.high_months}m",
+            sheet_name=f"{args.high_months}個月新高",
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    # 不帶參數（或只給 --menu）從終端機執行時進入互動選單。選單只負責組出
+    # 等價的 argv，之後仍走與手動下參數完全相同的路徑。
+    # 明確傳入 argv（測試、程式呼叫）或輸出被導向檔案／管線時都不會觸發。
+    if argv is None and sys.argv[1:] in ([], ["--menu"]):
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            argv = run_menu()
+            if argv is None:
+                return 0
+        elif sys.argv[1:] == ["--menu"]:
+            print("錯誤：--menu 需要互動式終端機。", file=sys.stderr)
+            return 2
+
     args = build_parser().parse_args(argv)
+
+    # 兩種模式的排序欄位不同，各給各的預設值
+    valid_sorts = HIGH_SORT_KEYS if args.mode == "high" else SORT_KEYS
+    if args.sort is None:
+        args.sort = "base" if args.mode == "high" else "spread"
+    elif args.sort not in valid_sorts:
+        print(
+            f"錯誤：--sort {args.sort} 不適用於 --mode {args.mode}，"
+            f"可用：{'、'.join(valid_sorts)}",
+            file=sys.stderr,
+        )
+        return 2
 
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,
@@ -310,13 +517,25 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     end = args.end or dt.date.today()
-    start = args.start or end - dt.timedelta(days=args.lookback_days)
+    if args.start:
+        start = args.start
+    elif args.mode == "high":
+        # 判定「within 天前那一天」是否創新高，仍需要它自己往前推 N 個月的
+        # 完整歷史，因此資料起點是 N 個月 + within 天，不是 N 個月
+        start = data_start_for(end, args.high_months, args.within).date()
+    else:
+        start = end - dt.timedelta(days=args.lookback_days)
     if start > end:
         console.print("[red]錯誤：起始日期晚於結束日期[/red]")
         return 2
 
     days = weekday_range(start, end)
     console.print(f"[cyan]掃描區間 {start} ~ {end}（{len(days)} 個平日）[/cyan]")
+    if args.mode == "high":
+        console.print(
+            f"[cyan]新高模式：{args.high_months} 個月收盤價新高"
+            + (f"，偵測最近 {args.within} 天內[/cyan]" if args.within else "，僅最新交易日[/cyan]")
+        )
 
     if not args.no_fetch:
         refresh_from = (
@@ -346,6 +565,9 @@ def main(argv: list[str] | None = None) -> int:
         dividend_events = by_code(events)
         if events.empty:
             console.print("[yellow]無除權息資料，股價將不還原權息。[/yellow]")
+
+    if args.mode == "high":
+        return _run_high(args, panel, dividend_events, start, end, group_label)
 
     result = compute_drawdowns(
         panel,
